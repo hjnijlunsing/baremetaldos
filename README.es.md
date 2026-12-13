@@ -110,6 +110,7 @@ Lo que funciona hoy:
 | MT-32 / MT-32 ROM | no implementado (no hay emulación de MT-32 sin sistema operativo) |
 | Imágenes de CD y de disquete en la tarjeta (`IMGMOUNT`) | funciona |
 | Unidad de CD-ROM USB | discos de datos ISO 9660 en solo lectura |
+| Memoria USB | archivos FAT12/FAT16/FAT32 montados como disco duro DOS |
 | Módem telefónico | no implementado |
 | Voodoo / 3dfx | no implementado |
 
@@ -841,6 +842,33 @@ IPXNET PING
 
 Una vez conectado, lanza el asistente IPX del juego (por ejemplo `IPXSETUP.EXE` en
 DOOM). Comprobado en hardware real entre Pi 3, Pi 4B y Pi 400.
+
+## Memorias USB (`MOUNT`)
+
+Conecta una memoria USB FAT12, FAT16 o FAT32 antes de arrancar:
+
+```dos
+MOUNT -usb
+MOUNT E USB1
+E:
+DIR
+```
+
+Los archivos existentes se pueden leer y escribir. `USB1`, `USB2` y `USB3`
+seleccionan los tres primeros discos USB; las unidades ópticas usan la
+numeración independiente `USBCD`. También se admite `MOUNT E USB1 -t hdd`,
+montar una carpeta como `MOUNT E "USB1:/DOS Games"` y añadir `-label JUEGOS`.
+`MOUNT` sin argumentos muestra las unidades DOS montadas.
+
+Se admite FAT directamente en el dispositivo y la primera partición FAT
+utilizable de un MBR. Esta configuración no admite exFAT, NTFS ni GPT.
+Se conserva el sistema de archivos existente y se informa del espacio libre
+respetando los límites de tamaño de DOS.
+
+Cierra los archivos, cambia a otra unidad y ejecuta `MOUNT -u E` antes de
+retirar la memoria. Si hay archivos DOS abiertos o falla el vaciado, la unidad
+sigue montada. Desmonta todas las letras que usen la misma memoria.
+Ctrl+F9 también vacía los volúmenes USB durante el apagado.
 
 ## CD-ROM USB e imágenes de disco (`IMGMOUNT`)
 

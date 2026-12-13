@@ -110,6 +110,7 @@ What works today:
 | MT-32 / MT-32 ROM | not implemented (no MT-32 emulation on bare metal) |
 | CD and floppy images on the card (`IMGMOUNT`) | works |
 | USB CD-ROM drive | ISO 9660 data discs, audio CDs and mixed-mode CD audio |
+| USB flash drive | FAT12/FAT16/FAT32 files mounted as a DOS hard drive |
 | Dial-up modem | not implemented |
 | Voodoo / 3dfx | not implemented |
 
@@ -836,6 +837,33 @@ IPXNET PING
 Once connected, launch the game's IPX network setup (for example `IPXSETUP.EXE`
 in DOOM). Verified on real hardware across Pi 3, Pi 4B and Pi 400.
 
+## USB flash drives (`MOUNT`)
+
+Connect a FAT12, FAT16 or FAT32 USB mass-storage stick before booting, then:
+
+```dos
+MOUNT -usb
+MOUNT E USB1
+E:
+DIR
+```
+
+The stick's existing files are available for reading and writing. `USB1`,
+`USB2` and `USB3` select the first three USB disks; optical drives have their
+own `USBCD` numbering. `MOUNT E USB1 -t hdd` is equivalent. You can also mount
+a directory, for example `MOUNT E "USB1:/DOS Games"`, or add `-label GAMES`.
+`MOUNT` without arguments lists the mounted DOS drives.
+
+Both a whole-device FAT filesystem and an MBR containing a FAT partition are
+supported; the first usable FAT partition is selected. exFAT, NTFS and GPT
+are not supported by this FAT configuration. The mount uses the existing
+filesystem and reports its free space through DOS's usual size limits.
+
+Close files, switch to another drive, and use `MOUNT -u E` before removing a
+stick. Unmount refuses open DOS files and retains the mount if flushing fails.
+If the same stick is mounted under several letters, unmount all of them.
+Ctrl+F9 also flushes mounted USB volumes during shutdown.
+
 ## USB CD-ROM and disc images (`IMGMOUNT`)
 
 Connect a USB optical drive that supports Mass Storage Bulk-Only Transport
@@ -1156,6 +1184,7 @@ make distclean       # remove build/ and third_party/ (keeps opt/)
 | `check-net` | Ethernet/WLAN device selection, IPv4 formatting and panel states (`bare_net.cpp`) |
 | `check-sdlnet` | the IPX-over-UDP `SDL_net` shim against host sockets/stubs |
 | `check-audio-clock` | the real mixer callback under libretro's drain-all contract, PCM continuity, fixed sample rates, clipping counters, audio activity/clock policy, prebuffering, partial writes, subframe submission and DMA underrun accounting |
+| `check-usb-disk` | real FatFs and Circle disk I/O against FAT12/16/32 media, MBR discovery, DOS mounts, read/write persistence, volume-specific free space, aliases, removal and flush failures |
 | `check-scaling` | aspect ratio and screen usage of the scaler, per mode |
 | `check-dynarec` | the page-table walk that makes the JIT cache executable |
 | `check-coreopts` | the CPU cycles the frontend asks the core for |
