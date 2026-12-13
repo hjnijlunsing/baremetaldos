@@ -24,6 +24,8 @@ class CUSBBulkOnlyMassStorageDevice : public CDevice {
 public:
 	unsigned GetOpticalBlockCount ();
 	unsigned GetOpticalMediaGeneration ();
+	int ReadOpticalTOC (void *, unsigned);
+	boolean ReadOpticalAudio (void *, u32, unsigned);
 	boolean ReadOpticalBlocks (void *, u32, unsigned);
 };
 EOF
@@ -37,3 +39,9 @@ python3 scripts/hostcheck/gen-usb-cdrom-media.py
 "${HOST_CXX:-g++}" -std=gnu++23 -O0 -Wall -Wextra -Werror \
     -o build/usb_cdrom_media_test scripts/hostcheck/usb_cdrom_media_test.cpp
 ./build/usb_cdrom_media_test
+"${HOST_CXX:-g++}" -std=gnu++23 -O0 -Wall -Wextra -Werror \
+    -Isrc/platform -o build/usb_cdrom_audio_test scripts/hostcheck/usb_cdrom_audio_test.cpp
+./build/usb_cdrom_audio_test
+"${HOST_CXX:-g++}" -std=gnu++23 -O0 -Wall -Wextra -Werror \
+    -o build/mount_directory_test scripts/hostcheck/mount_directory_test.cpp
+./build/mount_directory_test

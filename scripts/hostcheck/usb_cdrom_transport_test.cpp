@@ -47,7 +47,7 @@ struct CUSBRequest {
 #include "../../build/usb-cdrom-transport-types.inc"
 
 struct CUSBHostController {
-	u32 tag = 0, expected = 0;
+	u32 tag = 0, expected = 0, received = 0;
 	u8 opcode = 0, key = 0, asc = 0;
 	bool data = false, failed = false, halted = false;
 	bool attention = false, empty = false, busy = false, timeout = false, statusStall = false;
@@ -58,7 +58,16 @@ struct CUSBHostController {
 		assert(!halted);
 		assert(cbw.bCBWCBLength == 12); // USBODE's ATAPI packet subclass
 		tag = cbw.dCWBTag; expected = cbw.dCBWDataTransferLength;
-		opcode = cbw.CBWCB[0]; data = expected != 0; failed = false;
+		opcode = cbw.CBWCB[0]; data = expected != 0; failed = false; received = expected;
+		if (opcode == 0x43) {
+			assert(cbw.CBWCB[1] == 0 && cbw.CBWCB[6] == 0);
+			assert((unsigned(cbw.CBWCB[7]) << 8 | cbw.CBWCB[8]) == expected);
+			received = 20;
+		}
+		if (opcode == 0xBE) {
+			assert(cbw.CBWCB[1] == 4 && cbw.CBWCB[9] == 0x10 && cbw.CBWCB[10] == 0);
+			assert(expected == cbw.CBWCB[8] * 2352u);
+		}
 		++commands;
 		if (opcode != SCSI_REQUEST_SENSE && (attention || empty || busy)) {
 			failed = true;
@@ -76,7 +85,13 @@ struct CUSBHostController {
 				halted = true; urb->error = USBErrorStall; return false;
 			}
 			assert(urb->length == expected);
-			std::memset(urb->buffer, 0, urb->length);
+			std::memset(urb->buffer, 0, received);
+			if (opcode == 0x43) {
+				auto *toc = static_cast<u8 *>(urb->buffer);
+				toc[1] = 18; toc[2] = 1; toc[3] = 1;
+				toc[5] = 0x10; toc[6] = 1;
+				toc[13] = 0x10; toc[14] = 0xAA; toc[19] = 100;
+			}
 			if (opcode == SCSI_REQUEST_SENSE) {
 				auto *sense = static_cast<TSCSIRequestSenseResponse7x *>(urb->buffer);
 				sense->ResponseCode = 0x70; sense->SenseKey = key; sense->AdditionalSenseCode = asc;
@@ -93,11 +108,11 @@ struct CUSBHostController {
 			assert(!halted && urb->length == sizeof(TCSW));
 			auto *csw = static_cast<TCSW *>(urb->buffer);
 			csw->dCSWSignature = CSWSIGNATURE; csw->dCSWTag = tag;
-			csw->dCSWDataResidue = failed ? expected : 0;
+			csw->dCSWDataResidue = failed ? expected : expected - received;
 			csw->bCSWStatus = failed ? CSWSTATUS_FAILED : CSWSTATUS_PASSED;
 			++statuses;
 		}
-		urb->result = urb->length;
+		urb->result = urb->length == sizeof(TCSW) ? urb->length : received;
 		return true;
 	}
 	int ControlMessage(CUSBEndpoint *, unsigned, unsigned request, unsigned, unsigned,
@@ -112,12 +127,16 @@ public:
 	CUSBEndpoint in {1}, out {2}, zero {0};
 	CUSBEndpoint *m_pEndpointIn = &in, *m_pEndpointOut = &out;
 	unsigned m_nCWBTag = 0, m_nBlockCount = 0, m_nOpticalMediaGeneration = 0;
+	u32 m_nOpticalTOCHash = 0;
 	bool m_bOpticalDevice = true, m_bOpticalMediaChanged = false;
 	struct Descriptor { unsigned bInterfaceSubClass = 2; } descriptor;
 	Descriptor *GetInterfaceDescriptor() { return &descriptor; }
 	CUSBHostController *GetHost() { return &host; }
 	CUSBEndpoint *GetEndpoint0() { return &zero; }
 	boolean OpticalSense(u8 &, u8 &);
+	boolean OpticalReady();
+	int ReadOpticalTOC(void *, unsigned);
+	boolean ReadOpticalAudio(void *, u32, unsigned);
 	unsigned GetOpticalBlockCount();
 	boolean ReadOpticalBlocks(void *, u32, unsigned);
 	int OpticalTransfer(CUSBEndpoint *, void *, unsigned);
@@ -155,6 +174,11 @@ int main() {
 	assert(drive.host.commands - commands == 6); // three TUR/sense attempts
 	drive.host.busy = false;
 	assert(drive.GetOpticalBlockCount() == 360000);
+	std::vector<u8> toc(804);
+	assert(drive.ReadOpticalTOC(toc.data(), toc.size()) == 20);
+	std::vector<u8> audio(8 * 2352);
+	assert(drive.ReadOpticalAudio(audio.data(), 16, 8));
+	assert(!drive.ReadOpticalAudio(audio.data(), 16, 9));
 	drive.host.timeout = true;
 	unsigned clears = drive.host.clears;
 	commands = drive.host.commands;

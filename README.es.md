@@ -858,9 +858,38 @@ recargan la etiqueta, el directorio raíz y la caché, incluso con discos de
 igual capacidad. Si la unidad está vacía o cargando, devuelve un error de
 lectura; repite la operación cuando esté lista. Cierra los archivos antes de
 cambiar el disco. También puedes usar `IMGMOUNT -u D` y montar el siguiente.
-Las unidades físicas permiten leer discos de datos.
-Se admite una pista ISO 9660 y medios de menos de 2 GiB.
-Para pistas de audio de CD, usa una imagen CUE/BIN.
+Las unidades físicas permiten leer datos ISO 9660 y audio CD digital.
+Se admiten hasta 99 pistas; en discos mixtos, el sistema de archivos debe
+estar en la primera pista. El límite de datos sigue siendo 2 GiB.
+
+El audio se mezcla en la salida de sonido configurada de la Pi mediante
+el canal `CDAUDIO`. Los juegos pueden controlarlo por MSCDEX.
+
+Mientras se produce audio PCM audible, el governor mantiene margen de CPU
+incluso en una pantalla estática, respetando el techo de reloj y el veto térmico.
+La salida acumula 80 ms antes de empezar y conserva las escrituras parciales.
+Los cuadros sin cambios conservan la imagen mostrada y evitan repetir el
+escalado y la transferencia DMA mientras el audio necesita tiempo de CPU.
+El mezclador entrega bloques de unos 10 ms sin esperar al vídeo. La acumulación
+inicial ocurre una sola vez: una cola vacía nunca retrasa los bloques nuevos.
+`MIXER /AUDIOSTATS` muestra la ocupación, las muestras descartadas o saturadas,
+los rellenos DMA incompletos, los cuadros ausentes y la mayor pausa entre bloques.
+La ocupación de la cola no incluye el audio que ya está en los búferes DMA.
+Para probarlo:
+
+```dos
+CDPLAY LIST
+CDPLAY PLAY 2
+CDPLAY PAUSE
+CDPLAY RESUME
+CDPLAY STATUS
+CDPLAY STOP
+```
+
+La unidad predeterminada es D:; `CDPLAY E: PLAY 2` selecciona otra.
+Las pistas de datos se rechazan para reproducción. Los CD de audio se montan
+con el mismo comando `IMGMOUNT`. La unidad debe admitir extracción digital
+MMC con `READ TOC` y `READ CD`. En USBODE, usa CUE/BIN o CHD con pistas de audio.
 
 Con USBODE, espera a que el emulador esté listo y su imagen esté montada antes
 de arrancar BM-DOS. Si USBODE arranca después, mantenlo encendido y conectado,

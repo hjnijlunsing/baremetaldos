@@ -23,7 +23,7 @@ struct isoDrive {
 	bool loadImage() { dataCD = true; return true; }
 	bool RefreshUsbMedia();
 };
-#include "../../build/usb-cdrom-refresh.inc"
+
 struct TMSF { unsigned char min, sec, fr; };
 #define FRAMES_TO_MSF(f, m, s, r) do { *(m) = (f)/4500; *(s) = ((f)/75)%60; *(r) = (f)%75; } while (0)
 class CDROM_Interface_Image {
@@ -31,6 +31,8 @@ public:
 	struct Track { int number, start; };
 	std::vector<Track> tracks;
 	unsigned usbDevice = 1, usbGeneration = 0;
+	static CDROM_Interface_Image *images[26];
+	bool HasDataTrack() { return true; }
 	void InitNewMedia();
 	bool GetMediaTrayStatus(bool &, bool &, bool &);
 	bool GetAudioTracks(int &, int &, TMSF &);
@@ -43,6 +45,8 @@ public:
 	}
 };
 #include "../../build/usb-cdrom-image.inc"
+CDROM_Interface_Image *CDROM_Interface_Image::images[26] {};
+#include "../../build/usb-cdrom-refresh.inc"
 int main() {
 	isoDrive drive;
 	assert(drive.RefreshUsbMedia() && reloads == 1);

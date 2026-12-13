@@ -33,7 +33,17 @@
  #include "drives.h"
  #include "support.h"
  #include "setup.h"
-@@ -165,10 +169,67 @@
+@@ -155,8 +159,8 @@
+ CDROM_Interface_Image::~CDROM_Interface_Image()
+ {
+ 	refCount--;
++	ClearTracks(); // stops playback before the backing USB tracks are released
+ 	if (player.cd == this) player.cd = NULL;
+-	ClearTracks();
+ 	if (refCount == 0) {
+ 		SDL_DestroyMutex(player.mutex);
+ 		player.channel->Enable(false);
+@@ -165,10 +169,105 @@
  
  void CDROM_Interface_Image::InitNewMedia()
  {
@@ -59,29 +69,67 @@
 +	if (const unsigned device = BareUsbCdromNumber(path)) {
 +		class UsbCdromTrack final : public CDROM_Interface_Image::TrackFile {
 +		public:
-+			UsbCdromTrack(unsigned device, int length) : device(device), length(length) {}
-+
++			UsbCdromTrack(unsigned device, unsigned start, unsigned sectors, bool audio)
++				: device(device), start(start), sectors(sectors), audio(audio) {}
 +			bool read(Bit8u *buffer, int offset, int count) override
 +			{
-+				return offset >= 0 && offset <= length && count > 0 && count <= length - offset
-+				       && BareUsbCdromRead(device, buffer, offset, count);
++				const unsigned size = audio ? 2352u : 2048u;
++				if (offset < 0 || count <= 0 || unsigned(offset) % size || unsigned(count) % size
++				    || unsigned(offset) / size > sectors
++				    || unsigned(count) / size > sectors - unsigned(offset) / size) return false;
++				unsigned lba = start + unsigned(offset) / size;
++				if (!audio) return BareUsbCdromRead(device, buffer, int(lba * size), count);
++				// READ CD returns signed 16-bit little-endian stereo PCM (MMC-3
++				// table 154), matching DOSBox's existing CD mixer input.
++				while (count > 0) {
++					if (lba < cachedStart || lba >= cachedStart + cachedCount) {
++						cachedStart = lba;
++						cachedCount = 0;
++						const unsigned frames = std::min(8u, start + sectors - lba);
++						cache.resize(frames * size);
++						if (!BareUsbCdromReadAudio(device, cache.data(), lba, frames)) return false;
++						cachedCount = frames;
++					}
++					memcpy(buffer, cache.data() + (lba - cachedStart) * size, size);
++					buffer += size; count -= int(size); ++lba;
++				}
++				return true;
 +			}
-+
-+			int getLength() override { return length; }
-+
++			int getLength() override { return int(sectors * (audio ? 2352u : 2048u)); }
 +		private:
-+			const unsigned device;
-+			const int length;
++			unsigned device, start, sectors;
++			bool audio;
++			unsigned cachedStart = 0, cachedCount = 0;
++			std::vector<Bit8u> cache;
 +		};
 +
 +		usbDevice = device;
++		BareUsbCdromTOC toc;
++		if (BareUsbCdromGetTOC(device, &toc)) {
++			ClearTracks();
++			usbGeneration = toc.generation;
++			tracks.reserve(toc.count + 1);
++			for (unsigned i = 0; i < toc.count; ++i) {
++				const auto &t = toc.tracks[i];
++				const bool audio = !(t.control & 4);
++				const unsigned sectors = t.end - t.start;
++				if (sectors > unsigned(INT32_MAX) / (audio ? 2352u : 2048u)) {
++					ClearTracks(); return false;
++				}
++				auto *file = new UsbCdromTrack(device, t.start, sectors, audio);
++				tracks.push_back(Track{int(t.number), int(t.control << 4), int(t.start),
++					int(sectors), 0, audio ? 2352 : 2048, false, file});
++			}
++			tracks.push_back(Track{int(toc.count + 1), 0, int(toc.leadout), 0, 0, 2048, false, nullptr});
++			return true;
++		}
++		// Older data-only devices may not implement READ TOC.
 +		const int length = BareUsbCdromLength(device, &usbGeneration);
 +		if (length > 0) {
-+			auto file = std::make_unique<UsbCdromTrack>(device, length);
++			const int sectors = length / COOKED_SECTOR_SIZE;
++			auto file = std::make_unique<UsbCdromTrack>(device, 0, sectors, false);
 +			if (CanReadPVD(file.get(), COOKED_SECTOR_SIZE, false)) {
-+				const int sectors = length / COOKED_SECTOR_SIZE;
 +				ClearTracks();
-+				tracks.reserve(2);
 +				tracks.push_back(Track{1, 0x40, 0, sectors, 0, COOKED_SECTOR_SIZE, false, file.release()});
 +				tracks.push_back(Track{2, 0, sectors, 0, 0, COOKED_SECTOR_SIZE, false, nullptr});
 +				return true;
@@ -101,7 +149,7 @@
  	if (LoadCueSheet(path)) return true;
  	if (LoadIsoFile(path)) return true;
  	
-@@ -189,6 +250,7 @@
+@@ -189,6 +288,7 @@
  
  bool CDROM_Interface_Image::GetAudioTracks(int& stTrack, int& end, TMSF& leadOut)
  {
@@ -109,7 +157,7 @@
  	stTrack = 1;
  	end = (int)(tracks.size() - 1);
  	FRAMES_TO_MSF(tracks[tracks.size() - 1].start + 150, &leadOut.min, &leadOut.sec, &leadOut.fr);
-@@ -224,6 +286,16 @@
+@@ -224,6 +324,16 @@
  
  bool CDROM_Interface_Image::GetMediaTrayStatus(bool& mediaPresent, bool& mediaChanged, bool& trayOpen)
  {
@@ -126,7 +174,20 @@
  	mediaPresent = true;
  	mediaChanged = false;
  	trayOpen = false;
-@@ -319,6 +391,7 @@
+@@ -237,9 +347,10 @@
+ 	player.cd = this;
+ 	player.bufLen = 0;
+ 	player.currFrame = start;
+-	player.targetFrame = start + len;
++	player.targetFrame = (tracks.empty() || start >= (unsigned) tracks.back().start)
++		? start : start + std::min(len, (unsigned long) tracks.back().start - start);
+ 	int track = GetTrack(start) - 1;
+-	if(track >= 0 && tracks[track].attr == 0x40) {
++	if (track < 0 || len == 0 || tracks[track].attr & 0x40) {
+ 		LOG(LOG_MISC,LOG_WARN)("Game tries to play the data track. Not doing this");
+ 		player.isPlaying = false;
+ 		//Unclear wether return false should be here. 
+@@ -319,6 +430,7 @@
  
  int CDROM_Interface_Image::GetTrack(int sector)
  {
@@ -134,7 +195,17 @@
  	vector<Track>::iterator i = tracks.begin();
  	vector<Track>::iterator end = tracks.end() - 1;
  	
-@@ -479,7 +552,7 @@
+@@ -381,7 +493,8 @@
+ {
+ 	len *= 4;       // 16 bit, stereo
+ 	if (!len) return;
+-	if (!player.isPlaying || player.isPaused) {
++	if (!player.cd || !player.isPlaying || player.isPaused) {
++		if (!player.cd) player.isPlaying = false;
+ 		player.channel->AddSilence();
+ 		return;
+ 	}
+@@ -479,7 +592,7 @@
  	int seek = 16 * sectorSize;	// first vd is located at sector 16
  	if (sectorSize == RAW_SECTOR_SIZE && !mode2) seek += 16;
  	if (mode2) seek += 24;
@@ -143,19 +214,88 @@
  	// pvd[0] = descriptor type, pvd[1..5] = standard identifier, pvd[6] = iso version (+8 for High Sierra)
  	return ((pvd[0] == 1 && !strncmp((char*)(&pvd[1]), "CD001", 5) && pvd[6] == 1) ||
  			(pvd[8] == 1 && !strncmp((char*)(&pvd[9]), "CDROM", 5) && pvd[14] == 1));
+@@ -697,7 +810,7 @@
+ {
+ 	//Data track has attribute 0x40
+ 	for(track_it it = tracks.begin(); it != tracks.end(); it++) {
+-		if ((*it).attr == 0x40) return true;
++		if ((*it).attr & 0x40) return true;
+ 	}
+ 	return false;
+ }
+@@ -796,6 +909,11 @@
+ 
+ void CDROM_Interface_Image::ClearTracks()
+ {
++	if (player.cd == this) {
++		player.isPlaying = false;
++		player.isPaused = false;
++		player.bufLen = 0;
++	}
+ 	vector<Track>::iterator i = tracks.begin();
+ 	vector<Track>::iterator end = tracks.end();
+ 
 --- a/src/dos/dos_programs.cpp
 +++ b/src/dos/dos_programs.cpp
-@@ -30,6 +30,9 @@
+@@ -30,6 +30,10 @@
  #include "regs.h"
  #include "callback.h"
  #include "cdrom.h"
 +#ifdef __circle__
 +#include "bare_usb_cdrom.h"
++#include <dirent.h>
 +#endif
  #include "dos_system.h"
  #include "dos_inc.h"
  #include "bios.h"
-@@ -1355,6 +1358,12 @@
+@@ -60,6 +64,23 @@
+ #if C_DEBUG
+ Bitu DEBUG_EnableDebugger(void);
+ #endif
++
++// FatFs can open a volume root but f_stat() has no directory entry for it.
++// MOUNT needs only directory type here; retain normal metadata for all paths
++// on which stat succeeds, including regular files that MOUNT must reject.
++static bool StatMountPath(const char *path, struct stat *info) {
++	if (stat(path, info) == 0) return true;
++#ifdef __circle__
++	DIR *dir = opendir(path);
++	if (dir != NULL) {
++		closedir(dir);
++		memset(info, 0, sizeof(*info));
++		info->st_mode = S_IFDIR;
++		return true;
++	}
++#endif
++	return false;
++}
+ 
+ static Bitu ZDRIVE_NUM = 25;
+ 
+@@ -331,7 +352,7 @@
+ #if defined (WIN32) || defined(OS2)
+ 			/* Removing trailing backslash if not root dir so stat will succeed */
+ 			if(temp_line.size() > 3 && temp_line[temp_line.size()-1]=='\\') temp_line.erase(temp_line.size()-1,1);
+-			if (stat(temp_line.c_str(),&test)) {
++			if (!StatMountPath(temp_line.c_str(),&test)) {
+ #endif
+ #if defined(WIN32)
+ // Nothing to do here.
+@@ -355,11 +376,11 @@
+ 			}
+ 			if (failed) {
+ #else
+-			if (stat(temp_line.c_str(),&test)) {
++			if (!StatMountPath(temp_line.c_str(),&test)) {
+ 				failed = true;
+ 				Cross::ResolveHomedir(temp_line);
+ 				//Try again after resolving ~
+-				if(!stat(temp_line.c_str(),&test)) failed = false;
++				if(StatMountPath(temp_line.c_str(),&test)) failed = false;
+ 			}
+ 			if(failed) {
+ #endif
+@@ -1355,6 +1376,12 @@
  		// find all file parameters, assuming that all option parameters have been removed
  		while(cmd->FindCommand((unsigned int)(paths.size() + 2), temp_line) && temp_line.size()) {
  			
@@ -168,6 +308,16 @@
  			struct stat test;
  #ifdef __LIBRETRO__
  #ifndef WIN32
+@@ -1896,5 +1923,9 @@
+ 	PROGRAMS_MakeFile("LOADROM.COM", LOADROM_ProgramStart);
+ 	PROGRAMS_MakeFile("IMGMOUNT.COM", IMGMOUNT_ProgramStart);
+ 	PROGRAMS_MakeFile("KEYB.COM", KEYB_ProgramStart);
++#ifdef __circle__
++	extern void UsbCdplay_Init();
++	UsbCdplay_Init();
++#endif
+ 
+ }
 --- a/src/dos/dos_mscdex.cpp
 +++ b/src/dos/dos_mscdex.cpp
 @@ -29,6 +29,9 @@
@@ -240,7 +390,7 @@
  	if (pvd[0] == 1 && !strncmp((char*)(&pvd[1]), "CD001", 5) && pvd[6] == 1) iso = true;
  	else if (pvd[8] == 1 && !strncmp((char*)(&pvd[9]), "CDROM", 5) && pvd[14] == 1) iso = false;
  	else return false;
-@@ -538,7 +549,36 @@
+@@ -538,7 +549,42 @@
  	return false;
  }
  
@@ -259,8 +409,14 @@
 +	for (auto &entry : dirIterators) entry.valid = false;
 +	nextFreeDirIterator = 0;
 +	discLabel[0] = 0;
-+	if (length <= 0 || UpdateMscdex(driveLetter, fileName, subUnit) != 0 || !loadImage())
-+		return false;
++	if (length <= 0 || UpdateMscdex(driveLetter, fileName, subUnit) != 0) return false;
++	if (!loadImage()) {
++		if (CDROM_Interface_Image::images[subUnit]->HasDataTrack()) return false;
++		usbMediaGeneration = generation;
++		usbMediaReady = true;
++		Set_Label("Audio_CD", discLabel, true);
++		return true;
++	}
 +	usbMediaGeneration = generation;
 +	usbMediaReady = true;
 +	char label[32] = {};

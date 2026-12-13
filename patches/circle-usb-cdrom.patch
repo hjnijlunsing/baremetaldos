@@ -1,31 +1,34 @@
 diff --git a/include/circle/usb/usbmassdevice.h b/include/circle/usb/usbmassdevice.h
-index b9fb6f75..789829ef 100644
+index b9fb6f75..b3e1bcd8 100644
 --- a/include/circle/usb/usbmassdevice.h
 +++ b/include/circle/usb/usbmassdevice.h
-@@ -48,6 +48,12 @@ public:
+@@ -48,6 +48,14 @@ public:
  	u64 GetSize (void) const;		// in bytes
  	unsigned GetCapacity (void) const;	// in blocks
  
 +	// Optical media uses 2048-byte cooked sectors. A zero capacity means
 +	// that a supported disc is currently unavailable.
 +	unsigned GetOpticalBlockCount (void);
++	int ReadOpticalTOC (void *pBuffer, unsigned nLength);
++	boolean ReadOpticalAudio (void *pBuffer, u32 nLBA, unsigned nBlocks);
 +	unsigned GetOpticalMediaGeneration (void) const { return m_nOpticalMediaGeneration; }
 +	boolean ReadOpticalBlocks (void *pBuffer, u32 nLBA, unsigned nBlocks);
 +
  private:
  	int TryRead (void *pBuffer, size_t nCount);
  	int TryWrite (const void *pBuffer, size_t nCount);
-@@ -55,6 +61,9 @@ private:
+@@ -55,6 +63,10 @@ private:
  	int Command (void *pCmdBlk, size_t nCmdBlkLen, void *pBuffer, size_t nBufLen, boolean bIn);
  
  	int Reset (void);
 +	int OpticalTransfer (CUSBEndpoint *pEndpoint, void *pBuffer, unsigned nLength);
 +	boolean ClearOpticalHalt (CUSBEndpoint *pEndpoint, boolean bIn);
 +	boolean OpticalSense (u8 &nKey, u8 &nASC);
++	boolean OpticalReady (void);
  
  private:
  	CUSBEndpoint *m_pEndpointIn;
-@@ -67,7 +76,11 @@ private:
+@@ -67,7 +79,12 @@ private:
  	CPartitionManager *m_pPartitionManager;
  
  	static CNumberPool s_DeviceNumberPool;
@@ -34,6 +37,7 @@ index b9fb6f75..789829ef 100644
 +	boolean m_bOpticalDevice;
 +	boolean m_bOpticalMediaChanged;
 +	unsigned m_nOpticalMediaGeneration;
++	u32 m_nOpticalTOCHash;
  };
  
  #endif
@@ -53,7 +57,7 @@ index d2dba725..97806ec1 100644
  		pResult = new CUSBBulkOnlyMassStorageDevice (pParent);
  	}
 diff --git a/lib/usb/usbmassdevice.cpp b/lib/usb/usbmassdevice.cpp
-index cce11774..0bac8578 100644
+index cce11774..842a16bf 100644
 --- a/lib/usb/usbmassdevice.cpp
 +++ b/lib/usb/usbmassdevice.cpp
 @@ -19,6 +19,7 @@
@@ -76,7 +80,7 @@ index cce11774..0bac8578 100644
  static const char FromUmsd[] = "umsd";
  
  CUSBBulkOnlyMassStorageDevice::CUSBBulkOnlyMassStorageDevice (CUSBFunction *pFunction)
-@@ -207,7 +213,10 @@ CUSBBulkOnlyMassStorageDevice::CUSBBulkOnlyMassStorageDevice (CUSBFunction *pFun
+@@ -207,7 +213,11 @@ CUSBBulkOnlyMassStorageDevice::CUSBBulkOnlyMassStorageDevice (CUSBFunction *pFun
  	m_nBlockCount (0),
  	m_ullOffset (0),
  	m_pPartitionManager (0),
@@ -84,11 +88,12 @@ index cce11774..0bac8578 100644
 +	m_nDeviceNumber (0),
 +	m_bOpticalDevice (FALSE),
 +	m_bOpticalMediaChanged (FALSE),
-+	m_nOpticalMediaGeneration (0)
++	m_nOpticalMediaGeneration (0),
++	m_nOpticalTOCHash (0)
  {
  }
  
-@@ -215,9 +224,16 @@ CUSBBulkOnlyMassStorageDevice::~CUSBBulkOnlyMassStorageDevice (void)
+@@ -215,9 +225,16 @@ CUSBBulkOnlyMassStorageDevice::~CUSBBulkOnlyMassStorageDevice (void)
  {
  	if (m_nDeviceNumber != 0)
  	{
@@ -108,7 +113,7 @@ index cce11774..0bac8578 100644
  
  		m_nDeviceNumber = 0;
  	}
-@@ -304,6 +320,22 @@ boolean CUSBBulkOnlyMassStorageDevice::Configure (void)
+@@ -304,6 +321,22 @@ boolean CUSBBulkOnlyMassStorageDevice::Configure (void)
  		return FALSE;
  	}
  
@@ -131,7 +136,7 @@ index cce11774..0bac8578 100644
  	if (SCSIInquiryResponse.PeripheralDeviceType != SCSI_PDT_DIRECT_ACCESS_BLOCK)
  	{
  		CLogger::Get ()->Write (FromUmsd, LogError, "Unsupported device type: 0x%02X", (unsigned) SCSIInquiryResponse.PeripheralDeviceType);
-@@ -422,8 +454,110 @@ boolean CUSBBulkOnlyMassStorageDevice::Configure (void)
+@@ -422,8 +455,158 @@ boolean CUSBBulkOnlyMassStorageDevice::Configure (void)
  	return TRUE;
  }
  
@@ -156,9 +161,9 @@ index cce11774..0bac8578 100644
 +	return TRUE;
 +}
 +
-+unsigned CUSBBulkOnlyMassStorageDevice::GetOpticalBlockCount (void)
++boolean CUSBBulkOnlyMassStorageDevice::OpticalReady (void)
 +{
-+	if (!m_bOpticalDevice) return 0;
++	if (!m_bOpticalDevice) return FALSE;
 +	TSCSITestUnitReady Ready {};
 +	Ready.OperationCode = SCSI_OP_TEST_UNIT_READY;
 +	// Bound readiness polling. A loading drive can be mounted again later.
@@ -168,9 +173,16 @@ index cce11774..0bac8578 100644
 +		if (nResult >= 0) break;
 +		u8 nKey = 0, nASC = 0;
 +		if (nResult != -2 || !OpticalSense (nKey, nASC) || nAttempt >= 2
-+		    || (nKey != 6 && !(nKey == 2 && nASC == 4))) return 0;
++		    || (nKey != 6 && !(nKey == 2 && nASC == 4))) return FALSE;
 +		CTimer::Get ()->MsDelay (100);
 +	}
++
++	return TRUE;
++}
++
++unsigned CUSBBulkOnlyMassStorageDevice::GetOpticalBlockCount (void)
++{
++	if (!OpticalReady ()) return 0;
 +
 +	TSCSIReadCapacity10 Capacity {};
 +	Capacity.OperationCode = SCSI_OP_READ_CAPACITY10;
@@ -189,6 +201,47 @@ index cce11774..0bac8578 100644
 +	m_nBlockCount = nLast + 1;
 +	m_bOpticalMediaChanged = FALSE;
 +	return nLast + 1;
++}
++
++int CUSBBulkOnlyMassStorageDevice::ReadOpticalTOC (void *pBuffer, unsigned nLength)
++{
++	if (pBuffer == 0 || nLength < 4 || nLength > 804 || !OpticalReady ()) return -1;
++	u8 TOC[10] = {0x43}; // READ TOC format 0, LBA addresses, all tracks
++	TOC[7] = (u8) (nLength >> 8);
++	TOC[8] = (u8) nLength;
++	const int nResult = Command (TOC, sizeof TOC, pBuffer, nLength, TRUE);
++	if (nResult < 4)
++	{
++		u8 nKey = 0, nASC = 0;
++		if (nResult == -2) OpticalSense (nKey, nASC);
++		return -1;
++	}
++	u32 nHash = 2166136261u;
++	const u8 *pBytes = (const u8 *) pBuffer;
++	for (int i = 0; i < nResult; ++i) nHash = (nHash ^ pBytes[i]) * 16777619u;
++	if (nHash != m_nOpticalTOCHash) ++m_nOpticalMediaGeneration;
++	m_nOpticalTOCHash = nHash;
++	m_bOpticalMediaChanged = FALSE;
++	return nResult;
++}
++
++boolean CUSBBulkOnlyMassStorageDevice::ReadOpticalAudio (void *pBuffer, u32 nLBA, unsigned nBlocks)
++{
++	if (!m_bOpticalDevice || m_bOpticalMediaChanged
++	    || pBuffer == 0 || nBlocks == 0 || nBlocks > 8) return FALSE;
++	u8 Read[12] = {0xBE, 0x04}; // READ CD, expected sector type CD-DA
++	Read[2] = (u8) (nLBA >> 24); Read[3] = (u8) (nLBA >> 16);
++	Read[4] = (u8) (nLBA >> 8); Read[5] = (u8) nLBA;
++	Read[8] = (u8) nBlocks;
++	Read[9] = 0x10; // user data only: 2352 audio bytes, no subchannel
++	const int nResult = Command (Read, sizeof Read, pBuffer, nBlocks * 2352u, TRUE);
++	if (nResult != (int) (nBlocks * 2352u))
++	{
++		u8 nKey = 0, nASC = 0;
++		if (nResult == -2) OpticalSense (nKey, nASC);
++		return FALSE;
++	}
++	return TRUE;
 +}
 +
 +boolean CUSBBulkOnlyMassStorageDevice::ReadOpticalBlocks (void *pBuffer, u32 nLBA, unsigned nBlocks)
@@ -242,7 +295,7 @@ index cce11774..0bac8578 100644
  	unsigned nTries = MAX_TRIES;
  
  	int nResult;
-@@ -449,6 +583,8 @@ int CUSBBulkOnlyMassStorageDevice::Read (void *pBuffer, size_t nCount)
+@@ -449,6 +632,8 @@ int CUSBBulkOnlyMassStorageDevice::Read (void *pBuffer, size_t nCount)
  
  int CUSBBulkOnlyMassStorageDevice::Write (const void *pBuffer, size_t nCount)
  {
@@ -251,7 +304,7 @@ index cce11774..0bac8578 100644
  	unsigned nTries = MAX_TRIES;
  
  	int nResult;
-@@ -582,7 +718,10 @@ int CUSBBulkOnlyMassStorageDevice::Command (void *pCmdBlk, size_t nCmdBlkLen,
+@@ -582,7 +767,10 @@ int CUSBBulkOnlyMassStorageDevice::Command (void *pCmdBlk, size_t nCmdBlkLen,
  	pCBW->dCBWDataTransferLength = nBufLen;
  	pCBW->bmCBWFlags	     = bIn ? CBWFLAGS_DATA_IN : 0;
  	pCBW->bCBWLUN		     = CBWLUN;
@@ -263,7 +316,7 @@ index cce11774..0bac8578 100644
  
  	memcpy (pCBW->CBWCB, pCmdBlk, nCmdBlkLen);
  
-@@ -614,22 +753,27 @@ int CUSBBulkOnlyMassStorageDevice::Command (void *pCmdBlk, size_t nCmdBlkLen,
+@@ -614,22 +802,27 @@ int CUSBBulkOnlyMassStorageDevice::Command (void *pCmdBlk, size_t nCmdBlkLen,
  			}
  		}
  
@@ -299,7 +352,7 @@ index cce11774..0bac8578 100644
  			}
  
  			delete [] pDMABuffer;
-@@ -639,28 +783,38 @@ int CUSBBulkOnlyMassStorageDevice::Command (void *pCmdBlk, size_t nCmdBlkLen,
+@@ -639,28 +832,38 @@ int CUSBBulkOnlyMassStorageDevice::Command (void *pCmdBlk, size_t nCmdBlkLen,
  	DMA_BUFFER (u8, CSWBuffer, sizeof (TCSW));
  	TCSW *pCSW = (TCSW *) CSWBuffer;
  
@@ -354,7 +407,7 @@ index cce11774..0bac8578 100644
  		}
  	}
  
-@@ -678,6 +832,8 @@ int CUSBBulkOnlyMassStorageDevice::Command (void *pCmdBlk, size_t nCmdBlkLen,
+@@ -678,12 +881,16 @@ int CUSBBulkOnlyMassStorageDevice::Command (void *pCmdBlk, size_t nCmdBlkLen,
  		return -1;
  	}
  
@@ -363,3 +416,12 @@ index cce11774..0bac8578 100644
  	if (pCSW->bCSWStatus != CSWSTATUS_PASSED)
  	{
  		return -1;
+ 	}
+ 
+-	if (pCSW->dCSWDataResidue != 0)
++	if (pCSW->dCSWDataResidue != 0
++	    && (!m_bOpticalDevice || (size_t) nResult > nBufLen
++	        || pCSW->dCSWDataResidue != nBufLen - (size_t) nResult))
+ 	{
+ 		CLogger::Get ()->Write (FromUmsd, LogError, "Data residue is not 0");
+ 
